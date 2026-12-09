@@ -144,3 +144,14 @@ jobs:
             echo "No NPM_TOKEN secret - publishing via OIDC trusted publishing."
           fi
           npm publish --access public
+
+  # Only once the publish has succeeded: domma is told about a version npm
+  # actually has. See repin-downstream.yml.
+  downstream:
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/repin-downstream.yml
+    with:
+      version: ${{ github.event.inputs.ref || github.ref_name }}
+    secrets: inherit

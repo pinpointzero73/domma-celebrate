@@ -1,0 +1,144 @@
+# Open a PR in domma that moves its exact pin to a released domma-celebrate.
+#
+# Ported from domma-reactive's repin-downstream.yml (keep the two in step). It
+# replaces bump-js-from-celebrate.yml, which fired on the tag before npm served
+# the version (so the PR's npm ci 404'd), bumped domma's own version number
+# (domma-pipeline owns that), set a ^ range on an exact pin and left the
+# lockfile alone.
+#
+# Runs as the last job of publish.yml, so only after a publish succeeded, and
+# can be run by hand for a version that is already out:
+#
+#   Actions -> Re-pin downstream -> Run workflow -> 1.5.1
+#
+# The PR is for review, not auto-merged. Merging it does not release domma.
+# Needs the CROSS_REPO_PAT secret (contents + pull-request write on domma).
+
+name: Re-pin downstream
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'The released domma-celebrate version to pin, e.g. 1.1.0'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: domma-celebrate
+  TARGET: pinpointzero73/domma
+
+jobs:
+  repin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          VERSION="${VERSION#v}"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::\"$VERSION\" is not an X.Y.Z version"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      # main, not the tag: main holds the released CHANGELOG section too, and a
+      # tag cut before this workflow existed has no promote-changelog.mjs to
+      # print it with.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          path: source
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      # npm acknowledges a publish before every registry replica serves it; the
+      # 1.1.0 publish took a few minutes to appear. Installing too early fails
+      # with ETARGET, so wait for it.
+      - name: Wait for npm to serve the version
+        run: |
+          for i in $(seq 1 60); do
+            if npm view "$PACKAGE@$VERSION" version >/dev/null 2>&1; then
+              echo "$PACKAGE@$VERSION is on npm"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$PACKAGE@$VERSION did not appear on npm within 10 minutes"
+          exit 1
+
+      - name: Move the pin
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_PAT }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${TARGET}.git" target
+          cd target
+
+          BRANCH="repin/$PACKAGE-$VERSION"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo "::error::$TARGET already has a $BRANCH branch - close or merge that PR first"
+            exit 1
+          fi
+          git checkout -b "$BRANCH"
+
+          # Surgical, not `npm install`: the pin and the three lockfile fields,
+          # nothing re-resolved. Exit 3 means the pin is already there.
+          set +e
+          node ../source/scripts/repin.mjs "$PACKAGE" "$VERSION"
+          STATUS=$?
+          set -e
+          if [ "$STATUS" = 3 ]; then
+            echo "$TARGET already pins $PACKAGE $VERSION - nothing to do"
+            exit 0
+          fi
+          [ "$STATUS" = 0 ] || exit "$STATUS"
+
+          # A factual stub in the pending release notes, for the reviewer to
+          # edit - so an upgrade can no longer ship unrecorded. See the script.
+          node ../source/scripts/note-repin.mjs "$PACKAGE" "$VERSION" "https://github.com/pinpointzero73/domma-celebrate/blob/v$VERSION/CHANGELOG.md"
+
+          # Domma vendors this package's declarations into its own generated
+          # types; a pin moved without them makes its next Cut a release stop
+          # at "The build left changes". Regenerate them in the same PR.
+          if node -e "process.exit(require('./package.json').scripts?.['build:types'] ? 0 : 1)"; then
+            npm ci --no-audit --no-fund --ignore-scripts
+            npm run build:types
+          fi
+
+          git diff --stat
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: $PACKAGE $VERSION"
+          git push -u origin "$BRANCH"
+
+          NOTES=$(node ../source/scripts/promote-changelog.mjs --print "$VERSION" 2>/dev/null || echo "_No CHANGELOG section found for $VERSION._")
+          {
+            echo "Moves the exact \`$PACKAGE\` pin to **$VERSION**, published from ${GITHUB_REPOSITORY}@\`v$VERSION\`."
+            echo
+            echo "## What $VERSION changes"
+            echo
+            echo "$NOTES"
+            echo
+            echo "## Release notes"
+            echo
+            echo "This PR already notes the upgrade in \`docs/NEXT_RELEASE.md\` - \"Domma is now built against $PACKAGE $VERSION\" - so the release notes cannot miss it. Edit that to say what it means for Domma users before merging if it is more than a rebuild. Merging does not release Domma; run **Cut a release** for that."
+            echo
+            echo "---"
+            echo "Opened by [Re-pin downstream](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+          } > ../body.md
+
+          gh pr create --repo "$TARGET" --base main --head "$BRANCH" \
+            --title "chore: $PACKAGE $VERSION" --body-file ../body.md
